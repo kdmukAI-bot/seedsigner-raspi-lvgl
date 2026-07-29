@@ -139,6 +139,34 @@ static PyObject *mp_camera_scanner_debug_decode_stats(PyObject *self, PyObject *
     return Py_BuildValue("(KK)", (unsigned long long)attempts, (unsigned long long)hits);
 }
 
+// _debug_decode_timing() -> dict. Per-pass zbar timing bucketed by outcome — successful ("ok")
+// vs no-data ("no") — plus the stride-strip pre-processing segment ("prep"). sum/min/max are
+// nanoseconds; sumsq is microseconds-squared (see camera_engine.h). mean/stddev are derived on
+// the Python side; the successful-frame stddev is the metric's aim-confound self-audit.
+static PyObject *mp_camera_scanner_debug_decode_timing(PyObject *self, PyObject *args) {
+    (void)self;
+    (void)args;
+    camera_decode_timing t{};
+    camera_engine_decode_timing(&t);
+    return Py_BuildValue(
+        "{s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K}",
+        "ok_n",           (unsigned long long)t.ok_n,
+        "ok_sum_ns",      (unsigned long long)t.ok_sum_ns,
+        "ok_sumsq_us2",   (unsigned long long)t.ok_sumsq_us2,
+        "ok_min_ns",      (unsigned long long)t.ok_min_ns,
+        "ok_max_ns",      (unsigned long long)t.ok_max_ns,
+        "no_n",           (unsigned long long)t.no_n,
+        "no_sum_ns",      (unsigned long long)t.no_sum_ns,
+        "no_sumsq_us2",   (unsigned long long)t.no_sumsq_us2,
+        "no_min_ns",      (unsigned long long)t.no_min_ns,
+        "no_max_ns",      (unsigned long long)t.no_max_ns,
+        "prep_n",         (unsigned long long)t.prep_n,
+        "prep_sum_ns",    (unsigned long long)t.prep_sum_ns,
+        "prep_sumsq_us2", (unsigned long long)t.prep_sumsq_us2,
+        "prep_min_ns",    (unsigned long long)t.prep_min_ns,
+        "prep_max_ns",    (unsigned long long)t.prep_max_ns);
+}
+
 // --- Phase 2 decode delivery (ESP camera_scanner poll contract) -------------
 
 // poll_new() -> bytes | None. Drain one NEW decoded payload from the coordinator's
@@ -265,6 +293,8 @@ static PyMethodDef camera_scanner_methods[] = {
      "_debug_stats() -> (frames_in, frames_conv, frames_pub): lifetime frame counters."},
     {"_debug_decode_stats", mp_camera_scanner_debug_decode_stats, METH_NOARGS,
      "_debug_decode_stats() -> (attempts, hits): zbar decode passes + QR-found passes."},
+    {"_debug_decode_timing", mp_camera_scanner_debug_decode_timing, METH_NOARGS,
+     "_debug_decode_timing() -> dict: per-pass zbar timing (ok/no/prep buckets; ns sums, us^2 sumsq)."},
     {NULL, NULL, 0, NULL},
 };
 

@@ -149,6 +149,13 @@ Engine *g = nullptr;
 // teardown. Ordering: consume takes it UNDER the LVGL lock, then g->out_mtx.
 std::mutex s_engine_mtx;
 
+// Fresh preview frames blitted to the panel by the pump — the entropy-flow display-FPS counter,
+// mirroring the scan engine's s_n_pub. Namespace-static so it survives g's deletion on stop()
+// (the harness may read it after the session). Incremented only when pump_consume publishes a
+// newly-converted frame (the dirty guard), so re-pumps with nothing new don't inflate it. Reset
+// at start(); read via camera_entropy_engine_display_frames().
+std::atomic<uint64_t> s_ent_n_pub{0};
+
 // BT.601 studio-range YUV420 -> RGB565 with 0/90/180/270 rotation. Identical to the scan
 // engine's convert (kept local so the two engines stay independent; correctness-sensitive
 // so copied verbatim rather than re-derived).
@@ -440,6 +447,7 @@ int camera_entropy_engine_start() {
     // flows honour one rotation.
     g->rotate = camera_config_effective_rotation();
     g->conv_count.store(0);
+    s_ent_n_pub.store(0);
     camera_preview_get_sink_dims(&g->disp_w, &g->disp_h);
 
     g->manager = std::make_unique<CameraManager>();
@@ -659,7 +667,12 @@ void camera_entropy_engine_pump_consume() {
     if (g->dirty) {
         camera_preview_blit_rgb565(g->ready_buf.data(), g->ready_buf.size());
         g->dirty = false;
+        s_ent_n_pub.fetch_add(1, std::memory_order_relaxed);
     }
+}
+
+uint64_t camera_entropy_engine_display_frames() {
+    return s_ent_n_pub.load(std::memory_order_relaxed);
 }
 
 void camera_entropy_engine_capture() {

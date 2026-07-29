@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <map>
@@ -128,6 +129,36 @@ std::atomic<uint64_t> s_n_conv{0};  // frames converted by the blit worker
 std::atomic<uint64_t> s_n_pub{0};   // frames published to the sink by the pump
 std::atomic<uint64_t> s_n_dec{0};   // zbar decode passes run by the decode worker
 std::atomic<uint64_t> s_n_hit{0};   // decode passes that found >=1 QR symbol
+
+// Per-pass decode timing (single-writer: the decode thread). Successful ("ok") and no-data
+// ("no") zbar passes accumulate in separate buckets; the stride-strip pre-processing is timed
+// as its own "prep" bucket. sum/min/max are NANOSECONDS (to keep the sub-microsecond prep on
+// dev visible); sumsq is MICROSECONDS-SQUARED (ns-squared would overflow uint64 over a long
+// run). Reset at start(); read via camera_engine_decode_timing().
+std::atomic<uint64_t> s_dec_ok_n{0}, s_dec_ok_sum_ns{0}, s_dec_ok_sumsq_us2{0},
+                      s_dec_ok_min_ns{0}, s_dec_ok_max_ns{0};
+std::atomic<uint64_t> s_dec_no_n{0}, s_dec_no_sum_ns{0}, s_dec_no_sumsq_us2{0},
+                      s_dec_no_min_ns{0}, s_dec_no_max_ns{0};
+std::atomic<uint64_t> s_prep_n{0}, s_prep_sum_ns{0}, s_prep_sumsq_us2{0},
+                      s_prep_min_ns{0}, s_prep_max_ns{0};
+
+// Fold one nanosecond sample into a timing bucket. Relaxed atomics are safe because the decode
+// worker is the bucket's only writer; the Python reader samples over a window and tolerates a
+// torn cross-field snapshot. sumsq accumulates in microseconds to stay overflow-safe.
+inline void accumulate_ns(std::atomic<uint64_t> &n, std::atomic<uint64_t> &sum_ns,
+                          std::atomic<uint64_t> &sumsq_us2, std::atomic<uint64_t> &min_ns,
+                          std::atomic<uint64_t> &max_ns, uint64_t v_ns) {
+    uint64_t prev = n.fetch_add(1, std::memory_order_relaxed);
+    sum_ns.fetch_add(v_ns, std::memory_order_relaxed);
+    uint64_t v_us = v_ns / 1000;
+    sumsq_us2.fetch_add(v_us * v_us, std::memory_order_relaxed);
+    if (prev == 0 || v_ns < min_ns.load(std::memory_order_relaxed)) {
+        min_ns.store(v_ns, std::memory_order_relaxed);
+    }
+    if (prev == 0 || v_ns > max_ns.load(std::memory_order_relaxed)) {
+        max_ns.store(v_ns, std::memory_order_relaxed);
+    }
+}
 
 // BT.601 studio-range YUV420 -> RGB565 with 0/90/180/270 rotation. Mirrors
 // camera_preview.cpp's set_frame_yuv420 inner loop (Phase-1 keeps the proven
@@ -240,20 +271,33 @@ void decode_worker() {
         }
 
         // Stride-strip (e.g. 512 -> 480). Row-major contiguous runs — cache-friendly,
-        // unlike the column-major rotate read (§4.9), so this is cheap.
+        // unlike the column-major rotate read (§4.9), so this is cheap. Timed as the
+        // pre-processing segment: near-zero here (libcamera hands us a Y-plane, no colour
+        // conversion), but its v0.8.7 PIL counterpart is a real cost, so both builds report it.
+        auto t_prep0 = std::chrono::steady_clock::now();
         for (int y = 0; y < g->dec_h; ++y) {
             std::memcpy(gray.data() + static_cast<size_t>(y) * g->dec_w,
                         local.data() + static_cast<size_t>(y) * g->dec_ystride, g->dec_w);
         }
+        auto t_prep1 = std::chrono::steady_clock::now();
+        accumulate_ns(s_prep_n, s_prep_sum_ns, s_prep_sumsq_us2, s_prep_min_ns, s_prep_max_ns,
+                      static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          t_prep1 - t_prep0).count()));
 
         zbar_image_t *img = zbar_image_create();
         zbar_image_set_format(img, zbar_fourcc('Y', '8', '0', '0'));
         zbar_image_set_size(img, g->dec_w, g->dec_h);
         zbar_image_set_data(img, gray.data(),
                             static_cast<unsigned long>(g->dec_w) * g->dec_h, nullptr);
+        auto t_dec0 = std::chrono::steady_clock::now();
         int n = zbar_scan_image(g->zbar, img);
+        auto t_dec1 = std::chrono::steady_clock::now();
+        uint64_t dec_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            t_dec1 - t_dec0).count());
         s_n_dec.fetch_add(1, std::memory_order_relaxed);
         if (n > 0) {
+            accumulate_ns(s_dec_ok_n, s_dec_ok_sum_ns, s_dec_ok_sumsq_us2, s_dec_ok_min_ns,
+                          s_dec_ok_max_ns, dec_ns);
             s_n_hit.fetch_add(1, std::memory_order_relaxed);
             for (const zbar_symbol_t *sym = zbar_image_first_symbol(img);
                  sym; sym = zbar_symbol_next(sym)) {
@@ -262,6 +306,8 @@ void decode_worker() {
                 scan_coord_on_frame(reinterpret_cast<const uint8_t *>(data), len);
             }
         } else {
+            accumulate_ns(s_dec_no_n, s_dec_no_sum_ns, s_dec_no_sumsq_us2, s_dec_no_min_ns,
+                          s_dec_no_max_ns, dec_ns);
             scan_coord_on_frame(nullptr, 0);
         }
         zbar_image_destroy(img);
@@ -377,6 +423,12 @@ int camera_engine_start() {
     g->rotate = camera_config_effective_rotation();
     s_n_in.store(0); s_n_conv.store(0); s_n_pub.store(0);
     s_n_dec.store(0); s_n_hit.store(0);
+    s_dec_ok_n.store(0); s_dec_ok_sum_ns.store(0); s_dec_ok_sumsq_us2.store(0);
+    s_dec_ok_min_ns.store(0); s_dec_ok_max_ns.store(0);
+    s_dec_no_n.store(0); s_dec_no_sum_ns.store(0); s_dec_no_sumsq_us2.store(0);
+    s_dec_no_min_ns.store(0); s_dec_no_max_ns.store(0);
+    s_prep_n.store(0); s_prep_sum_ns.store(0); s_prep_sumsq_us2.store(0);
+    s_prep_min_ns.store(0); s_prep_max_ns.store(0);
     camera_preview_get_sink_dims(&g->disp_w, &g->disp_h);
 
     g->manager = std::make_unique<CameraManager>();
@@ -608,4 +660,23 @@ void camera_engine_stats(uint64_t *frames_in, uint64_t *frames_conv, uint64_t *f
 void camera_engine_decode_stats(uint64_t *attempts, uint64_t *hits) {
     if (attempts) *attempts = s_n_dec.load(std::memory_order_relaxed);
     if (hits)     *hits     = s_n_hit.load(std::memory_order_relaxed);
+}
+
+void camera_engine_decode_timing(camera_decode_timing *out) {
+    if (!out) return;
+    out->ok_n         = s_dec_ok_n.load(std::memory_order_relaxed);
+    out->ok_sum_ns    = s_dec_ok_sum_ns.load(std::memory_order_relaxed);
+    out->ok_sumsq_us2 = s_dec_ok_sumsq_us2.load(std::memory_order_relaxed);
+    out->ok_min_ns    = s_dec_ok_min_ns.load(std::memory_order_relaxed);
+    out->ok_max_ns    = s_dec_ok_max_ns.load(std::memory_order_relaxed);
+    out->no_n         = s_dec_no_n.load(std::memory_order_relaxed);
+    out->no_sum_ns    = s_dec_no_sum_ns.load(std::memory_order_relaxed);
+    out->no_sumsq_us2 = s_dec_no_sumsq_us2.load(std::memory_order_relaxed);
+    out->no_min_ns    = s_dec_no_min_ns.load(std::memory_order_relaxed);
+    out->no_max_ns    = s_dec_no_max_ns.load(std::memory_order_relaxed);
+    out->prep_n         = s_prep_n.load(std::memory_order_relaxed);
+    out->prep_sum_ns    = s_prep_sum_ns.load(std::memory_order_relaxed);
+    out->prep_sumsq_us2 = s_prep_sumsq_us2.load(std::memory_order_relaxed);
+    out->prep_min_ns    = s_prep_min_ns.load(std::memory_order_relaxed);
+    out->prep_max_ns    = s_prep_max_ns.load(std::memory_order_relaxed);
 }

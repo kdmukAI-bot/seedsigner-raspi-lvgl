@@ -54,4 +54,17 @@ void camera_engine_stats(uint64_t *frames_in, uint64_t *frames_conv, uint64_t *f
 // symbol (hits). attempts/elapsed is the decoder's frame rate. Zero when no session.
 void camera_engine_decode_stats(uint64_t *attempts, uint64_t *hits);
 
+// Per-pass decode timing, bucketed: successful zbar passes (ok), no-data passes (no), and the
+// stride-strip pre-processing segment (prep). sum/min/max are NANOSECONDS; sumsq is
+// MICROSECONDS-SQUARED (ns-squared overflows uint64 over a long run). Derive per bucket:
+//   mean_us   = sum_ns / n / 1000
+//   stddev_us = sqrt(sumsq_us2 / n - mean_us^2)
+// All zero when no session has run. Backs camera_scanner._debug_decode_timing.
+struct camera_decode_timing {
+    uint64_t ok_n, ok_sum_ns, ok_sumsq_us2, ok_min_ns, ok_max_ns;
+    uint64_t no_n, no_sum_ns, no_sumsq_us2, no_min_ns, no_max_ns;
+    uint64_t prep_n, prep_sum_ns, prep_sumsq_us2, prep_min_ns, prep_max_ns;
+};
+void camera_engine_decode_timing(camera_decode_timing *out);
+
 #endif  // SS_CAMERA_ENGINE_H

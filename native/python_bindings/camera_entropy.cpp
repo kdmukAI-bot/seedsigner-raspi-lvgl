@@ -168,6 +168,15 @@ static PyObject *mp_camera_entropy_frames_chained(PyObject *self, PyObject *args
     return PyLong_FromUnsignedLong(entropy_coord_frames_chained());
 }
 
+// _debug_display_frames() -> int. Fresh preview frames blitted to the panel so far — the exact
+// entropy display-FPS source (this / elapsed), counting only newly-converted published frames
+// rather than the frames_chained convert-side proxy. Benchmark instrument.
+static PyObject *mp_camera_entropy_debug_display_frames(PyObject *self, PyObject *args) {
+    (void)self;
+    (void)args;
+    return PyLong_FromUnsignedLongLong(camera_entropy_engine_display_frames());
+}
+
 // capture() -> None. Arm the pinned-exposure capture + show the "Capturing…" transient;
 // get_result() flips to CONFIRM once the frame is latched.
 static PyObject *mp_camera_entropy_capture(PyObject *self, PyObject *args) {
@@ -279,6 +288,8 @@ static PyMethodDef camera_entropy_methods[] = {
      "is_running() -> bool: True while the entropy engine is live."},
     {"frames_chained", mp_camera_entropy_frames_chained, METH_NOARGS,
      "frames_chained() -> int: preview frames chained into the digest so far."},
+    {"_debug_display_frames", mp_camera_entropy_debug_display_frames, METH_NOARGS,
+     "_debug_display_frames() -> int: fresh frames blitted to the panel (exact display FPS source)."},
     {"capture", mp_camera_entropy_capture, METH_NOARGS,
      "capture(): pin exposure + latch the final frame."},
     {"get_result", mp_camera_entropy_get_result, METH_NOARGS,

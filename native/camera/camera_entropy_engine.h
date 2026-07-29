@@ -68,4 +68,10 @@ void camera_entropy_engine_capture();
 // resume chaining live frames. No-op if not running.
 void camera_entropy_engine_resume();
 
+// Fresh preview frames blitted to the panel so far — the entropy-flow display-FPS counter
+// (frames_pushed/elapsed). Counts only newly-converted frames actually published (not re-pumps),
+// so it is the exact panel FPS, not the frames_chained convert-side proxy. Zero when no session
+// has run. Backs camera_entropy._debug_display_frames.
+uint64_t camera_entropy_engine_display_frames();
+
 #endif  // SS_CAMERA_ENTROPY_ENGINE_H
